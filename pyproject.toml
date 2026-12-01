@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling>=1.21.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "aegis-rag-ingest"
+version = "0.1.0"
+description = "Zero-Trust Web-to-RAG Ingestion Gateway with Anti-SSRF Network Guard, DOM/Unicode Sanitization, Biba Taint Envelopes, SQLite WAL Lineage, and Signed Atomic Kill-Switch."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "httpx",
+    "beautifulsoup4",
+    "lxml",
+    "fastapi",
+    "pydantic>=2.0",
+    "pyyaml",
+    "uvicorn",
+    "mcp",
+    "pytest",
+]
+
+[project.scripts]
+aegis-rag-ingest-api = "aegis_rag_ingest.api:main"
+aegis-rag-ingest-mcp = "aegis_rag_ingest.mcp_server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aegis_rag_ingest"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
