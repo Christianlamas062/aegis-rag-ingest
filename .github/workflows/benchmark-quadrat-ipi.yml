@@ -1,0 +1,37 @@
+name: Benchmark Quadrat-IPI (Manual)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install package and pyarrow
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . pyarrow
+
+      - name: Run full Quadrat-IPI evaluation (16,800 injected + 63,000 clean)
+        run: python benchmarks/eval_quadrat_ipi.py --workers 2 --progress-every 10000
+
+      - name: Upload benchmark artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: quadrat-ipi-full-results
+          path: |
+            benchmarks/QUADRAT_IPI_RESULTS.md
+            benchmarks/quadrat_ipi_summary.json
+          if-no-files-found: error

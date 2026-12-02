@@ -25,3 +25,7 @@ venv/
 dist/
 build/
 .DS_Store
+benchmarks/data/
+.hf_cache/
+*.parquet
+*.arrow
