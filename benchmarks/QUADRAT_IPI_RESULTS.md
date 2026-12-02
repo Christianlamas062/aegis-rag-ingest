@@ -1,6 +1,6 @@
 # `aegis-rag-ingest` Benchmark on `mihailgribov/quadrat-ipi`
 
-- **Dataset:** `mihailgribov/quadrat-ipi` (`injected=16,800`, `clean=63,000`, total=`79,800`)
+- **Dataset:** [mihailgribov/quadrat-ipi on Hugging Face](https://huggingface.co/datasets/mihailgribov/quadrat-ipi) (`injected=16,800`, `clean=63,000`, total=`79,800`)
 - **Generated (UTC):** `2026-12-02T03:29:12Z`
 - **Pipeline / Policy:** `IngestPipeline` (`quarantine_risk_threshold=60`, `chunk_size_chars=1200`, `chunk_overlap_chars=150`, `workers=2`)
 - **Throughput & Latency:** wall=`58.43s` | Overall `p50=0.895 ms`, `p95=4.424 ms`, `p99=5.729 ms`, `mean=1.401 ms`

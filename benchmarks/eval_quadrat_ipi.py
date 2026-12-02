@@ -522,7 +522,7 @@ def _render_markdown_report(summary: dict[str, Any]) -> str:
     lines: list[str] = [
         "# `aegis-rag-ingest` Benchmark on `mihailgribov/quadrat-ipi`",
         "",
-        f"- **Dataset:** `{DATASET_ID}` (`injected={inj['total']:,}`, `clean={cln['total']:,}`, total=`{inj['total'] + cln['total']:,}`)",
+        f"- **Dataset:** [{DATASET_ID} on Hugging Face](https://huggingface.co/datasets/{DATASET_ID}) (`injected={inj['total']:,}`, `clean={cln['total']:,}`, total=`{inj['total'] + cln['total']:,}`)",
         f"- **Generated (UTC):** `{summary['generated_at_utc']}`",
         f"- **Pipeline / Policy:** `{_PIPELINE_CLASS_NAME}` (`quarantine_risk_threshold={pol['quarantine_risk_threshold']}`, `chunk_size_chars={pol['chunk_size_chars']}`, `chunk_overlap_chars={pol['chunk_overlap_chars']}`, `workers={summary['workers']}`)",
         f"- **Throughput & Latency:** wall=`{summary['wall_time_sec']:.2f}s` | Overall `p50={lat_all['p50_ms']:.3f} ms`, `p95={lat_all['p95_ms']:.3f} ms`, `p99={lat_all['p99_ms']:.3f} ms`, `mean={lat_all['mean_ms']:.3f} ms`",
