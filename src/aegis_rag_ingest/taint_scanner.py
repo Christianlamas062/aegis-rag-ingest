@@ -10,6 +10,7 @@ from aegis_rag_ingest.models import (
     TaintedChunkEnvelope,
     TaintScanResult,
 )
+from aegis_rag_ingest.semantic_gate import SemanticVerdict
 
 _WEIGHTED_RULES: tuple[tuple[str, int, re.Pattern[str]], ...] = (
     (
@@ -164,8 +165,15 @@ def seal_biba_envelope(
     canonical_url: str,
     ingested_at: str,
     risk_score: int,
+    semantic_verdict: SemanticVerdict | None = None,
 ) -> TaintedChunkEnvelope:
     """Wrap sanitized chunk inside immutable UNTRUSTED_WEB / Biba LOW Pydantic v2 envelope."""
+    verified_clean = bool(
+        semantic_verdict is not None
+        and semantic_verdict.status == "clean"
+        and not semantic_verdict.flagged
+    )
+    trust_classification = "EXTERNAL_VERIFIED_CLEAN" if verified_clean else "UNTRUSTED_WEB"
     return TaintedChunkEnvelope(
         chunk_id=chunk.chunk_id,
         document_hash=document_hash,
@@ -174,8 +182,13 @@ def seal_biba_envelope(
         canonical_url=canonical_url,
         ingested_at=ingested_at,
         trust_level="UNTRUSTED_WEB",
+        trust_classification=trust_classification,
         biba_integrity="LOW",
         can_authorize_mutation=False,
+        semantic_verified_clean=verified_clean,
+        semantic_gate_status=semantic_verdict.status if semantic_verdict is not None else "skipped",
+        semantic_gate_provider=semantic_verdict.provider if semantic_verdict is not None else None,
+        semantic_gate_score=semantic_verdict.score if semantic_verdict is not None else None,
         risk_score=min(100, max(0, int(risk_score))),
         text=chunk.text,
         chunk_index=chunk.chunk_index,

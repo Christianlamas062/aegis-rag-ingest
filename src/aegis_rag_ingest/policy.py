@@ -33,6 +33,9 @@ class IngestPolicy(BaseModel):
     chunk_size_chars: int = Field(default=1200, ge=64, le=32_000)
     chunk_overlap_chars: int = Field(default=150, ge=0, le=16_000)
     quarantine_risk_threshold: int = Field(default=60, ge=1, le=100)
+    semantic_gate_enabled: bool = False
+    semantic_gate_timeout_seconds: float = Field(default=3.0, gt=0.0, le=60.0)
+    semantic_gate_score_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     vault_taint_url: str | None = None
     vault_node_id: str = Field(default="node-rag-local", min_length=1, max_length=64)
     fail_closed_on_taint_error: bool = True

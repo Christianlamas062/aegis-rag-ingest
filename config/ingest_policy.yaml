@@ -12,3 +12,6 @@ read_timeout_sec: 10.0
 chunk_size_chars: 1200
 chunk_overlap_chars: 150
 quarantine_risk_threshold: 60
+semantic_gate_enabled: false
+semantic_gate_timeout_seconds: 3.0
+semantic_gate_score_threshold: null

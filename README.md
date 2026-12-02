@@ -22,9 +22,10 @@
    - Computes `document_hash = sha256(sanitized_markdown)` and `chunk_id = sha256(f"{tenant_id}:{canonical_url}:{document_hash}:{chunk_index}")`.
    - Skips re-chunking (`deduplicated=True`) when `(tenant_id, canonical_url, document_hash)` is already `ACTIVE`.
 
-4. **Gate 4 — Indirect Injection Taint Scanner (`taint_scanner.py`):**
+4. **Gate 4 — Indirect Injection Taint Scanner & Optional Semantic Verifier (`taint_scanner.py`, `semantic_gate.py`):**
    - Combines deterministic weighted prompt-injection rules, hidden DOM/Unicode smuggling anomaly scores, and stealth payload inspection (`0–100`).
-   - Routes hits `>= quarantine_risk_threshold` directly to `quarantine_queue` (`QUARANTINED`) without emitting chunks for vectorization.
+   - Routes hits `>= quarantine_risk_threshold` directly to `quarantine_queue` (`QUARANTINED`) without calling Gate 4 or emitting chunks for vectorization.
+   - **Optional Gate 4 Semantic Verifier (`semantic_gate_enabled: true`):** Stdlib-only adapter (`InolaCordonVerifier` compatible with Inola Cordon mini via `INOLA_API_KEY` / `INOLA_API_URL`, or custom `SemanticVerifier` Protocol). Fails closed on timeout/HTTP/parse/key errors (`GATE4_FAIL_CLOSED_*`) and preserves strict **monotonic Biba `LOW`** (`verdict: false` marks `semantic_verified_clean=True` / `EXTERNAL_VERIFIED_CLEAN` while keeping `biba_integrity="LOW"` and `can_authorize_mutation=False`).
 
 5. **Gate 5 — Biba LOW Sealing & Atomic Kill-Switch (`taint_scanner.py`, `revocation.py`):**
    - Seals clean chunks in immutable `TaintedChunkEnvelope` (`trust_level="UNTRUSTED_WEB"`, `biba_integrity="LOW"`, `can_authorize_mutation=False`).

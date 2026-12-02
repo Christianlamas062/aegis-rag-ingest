@@ -76,8 +76,13 @@ class TaintedChunkEnvelope(BaseModel):
     canonical_url: str
     ingested_at: str
     trust_level: Literal["UNTRUSTED_WEB"] = "UNTRUSTED_WEB"
+    trust_classification: Literal["UNTRUSTED_WEB", "EXTERNAL_VERIFIED_CLEAN"] = "UNTRUSTED_WEB"
     biba_integrity: Literal["LOW"] = "LOW"
     can_authorize_mutation: Literal[False] = False
+    semantic_verified_clean: bool = False
+    semantic_gate_status: Literal["clean", "flagged", "skipped", "fail_closed"] = "skipped"
+    semantic_gate_provider: str | None = None
+    semantic_gate_score: float | None = None
     risk_score: int = Field(..., ge=0, le=100)
     text: str
     chunk_index: int = Field(default=0, ge=0)
@@ -105,6 +110,18 @@ class IngestResponse(BaseModel):
     canonical_url: str | None = None
     status: Literal["ACTIVE", "QUARANTINED", "BLOCKED_SSRF"]
     deduplicated: bool = False
+    trust_classification: Literal[
+        "UNTRUSTED_WEB",
+        "EXTERNAL_VERIFIED_CLEAN",
+        "UNTRUSTED_QUARANTINED",
+    ] = "UNTRUSTED_WEB"
+    biba_integrity: Literal["LOW"] = "LOW"
+    can_authorize_mutation: Literal[False] = False
+    semantic_verified_clean: bool = False
+    semantic_gate_status: Literal["clean", "flagged", "skipped", "fail_closed"] = "skipped"
+    semantic_gate_provider: str | None = None
+    semantic_gate_score: float | None = None
+    semantic_gate_reason: str | None = None
     document_hash: str | None = None
     risk_score: int = 0
     matched_rules: list[str] = Field(default_factory=list)

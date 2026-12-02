@@ -40,6 +40,12 @@ from aegis_rag_ingest.revocation import (
     VectorPurgePort,
 )
 from aegis_rag_ingest.sanitizer import sanitize_html
+from aegis_rag_ingest.semantic_gate import (
+    InolaCordonVerifier,
+    SemanticVerdict,
+    SemanticVerifier,
+    apply_semantic_threshold,
+)
 from aegis_rag_ingest.taint_scanner import (
     scan_chunk_text,
     scan_document_and_chunks,
@@ -55,6 +61,7 @@ __all__ = [
     "IngestPolicy",
     "IngestRequest",
     "IngestResponse",
+    "InolaCordonVerifier",
     "InvalidUrlError",
     "LineageStore",
     "NetworkGuard",
@@ -68,11 +75,14 @@ __all__ = [
     "RevokeRequest",
     "SSRFBlockedError",
     "SanitizationReport",
+    "SemanticVerdict",
+    "SemanticVerifier",
     "TaintScanResult",
     "TaintedChunkEnvelope",
     "TelemetryEventRecord",
     "UnsupportedContentTypeError",
     "VectorPurgePort",
+    "apply_semantic_threshold",
     "canonicalize_url",
     "chunk_markdown",
     "compute_chunk_id",

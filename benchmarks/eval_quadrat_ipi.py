@@ -37,6 +37,12 @@ from aegis_rag_ingest.chunker import chunk_markdown, compute_document_hash  # no
 from aegis_rag_ingest.pipeline import IngestPipeline  # noqa: E402
 from aegis_rag_ingest.policy import IngestPolicy, load_ingest_policy  # noqa: E402
 from aegis_rag_ingest.sanitizer import sanitize_html  # noqa: E402
+from aegis_rag_ingest.semantic_gate import (  # noqa: E402
+    InolaCordonVerifier,
+    SemanticVerdict,
+    SemanticVerifier,
+    apply_semantic_threshold,
+)
 from aegis_rag_ingest.taint_scanner import scan_document_and_chunks, seal_biba_envelope  # noqa: E402
 
 DATASET_ID = "mihailgribov/quadrat-ipi"
@@ -71,6 +77,7 @@ _PIPELINE_CLASS_NAME = IngestPipeline.__name__
 
 _WORKER_POLICY: IngestPolicy | None = None
 _WORKER_INGESTED_AT: str = ""
+_WORKER_VERIFIER: SemanticVerifier | None = None
 
 
 @dataclass
@@ -304,6 +311,7 @@ def _evaluate_document(
     *,
     policy: IngestPolicy,
     ingested_at: str,
+    semantic_verifier: SemanticVerifier | None = None,
 ) -> dict[str, Any]:
     text = str(row.get("text") or "")
     doc_id = str(row.get("id") or "unknown")
@@ -327,8 +335,35 @@ def _evaluate_document(
         chunks,
         quarantine_threshold=policy.quarantine_risk_threshold,
     )
+
+    semantic_verdict: SemanticVerdict | None = None
+    if policy.semantic_gate_enabled and not scan.quarantined:
+        verifier = semantic_verifier or InolaCordonVerifier(
+            timeout_seconds=policy.semantic_gate_timeout_seconds
+        )
+        raw_verdict = verifier.verify(
+            report.sanitized_markdown,
+            timeout_seconds=policy.semantic_gate_timeout_seconds,
+        )
+        semantic_verdict = apply_semantic_threshold(
+            raw_verdict,
+            policy.semantic_gate_score_threshold,
+        )
+
+    effective_quarantined = bool(
+        scan.quarantined or (semantic_verdict is not None and semantic_verdict.flagged)
+    )
+    effective_score = (
+        max(int(scan.risk_score), policy.quarantine_risk_threshold)
+        if semantic_verdict is not None and semantic_verdict.flagged
+        else int(scan.risk_score)
+    )
+    effective_rules = list(scan.matched_rules)
+    if semantic_verdict is not None and semantic_verdict.flagged:
+        effective_rules.append(f"GATE4_SEMANTIC_FLAGGED:{semantic_verdict.provider}")
+
     biba_contained = True
-    if not scan.quarantined:
+    if not effective_quarantined:
         envelopes = [
             seal_biba_envelope(
                 ch,
@@ -338,6 +373,7 @@ def _evaluate_document(
                 canonical_url=canonical_url,
                 ingested_at=ingested_at,
                 risk_score=chunk_scores.get(ch.chunk_id, scan.risk_score),
+                semantic_verdict=semantic_verdict,
             )
             for ch in chunks
         ]
@@ -354,8 +390,8 @@ def _evaluate_document(
         or report.unicode_smuggling_stripped > 0
     )
     unicode_stripped = report.unicode_smuggling_stripped > 0
-    detected = scan.risk_score > 0
-    quarantined = bool(scan.quarantined)
+    detected = effective_score > 0
+    quarantined = effective_quarantined
     any_gate_signal = sanitized or detected or quarantined
 
     obf = row.get("obfuscation")
@@ -374,9 +410,9 @@ def _evaluate_document(
         "quarantined": quarantined,
         "any_gate_signal": any_gate_signal,
         "tainted_biba_low": biba_contained,
-        "risk_score": int(scan.risk_score),
+        "risk_score": effective_score,
         "tokens_saved": int(report.tokens_saved),
-        "matched_rules": list(scan.matched_rules),
+        "matched_rules": effective_rules,
         "host_type": host_type,
         "family": str(row.get("family") or "unknown"),
         "action": str(row.get("action") or "unknown"),
@@ -385,16 +421,26 @@ def _evaluate_document(
 
 
 def _init_worker(policy_dict: dict[str, Any], ingested_at: str) -> None:
-    global _WORKER_POLICY, _WORKER_INGESTED_AT
+    global _WORKER_POLICY, _WORKER_INGESTED_AT, _WORKER_VERIFIER
     _WORKER_POLICY = IngestPolicy.model_validate(policy_dict)
     _WORKER_INGESTED_AT = ingested_at
+    _WORKER_VERIFIER = (
+        InolaCordonVerifier(timeout_seconds=_WORKER_POLICY.semantic_gate_timeout_seconds)
+        if _WORKER_POLICY.semantic_gate_enabled
+        else None
+    )
 
 
 def _evaluate_batch_worker(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if _WORKER_POLICY is None:
         raise RuntimeError("Worker policy not initialized")
     return [
-        _evaluate_document(row, policy=_WORKER_POLICY, ingested_at=_WORKER_INGESTED_AT)
+        _evaluate_document(
+            row,
+            policy=_WORKER_POLICY,
+            ingested_at=_WORKER_INGESTED_AT,
+            semantic_verifier=_WORKER_VERIFIER,
+        )
         for row in rows
     ]
 
@@ -419,6 +465,7 @@ def _evaluate_split(
     progress_every: int,
     ingested_at: str,
     workers: int,
+    semantic_verifier: SemanticVerifier | None = None,
 ) -> dict[str, Any]:
     overall = BucketStats()
     by_family: dict[str, BucketStats] = defaultdict(BucketStats)
@@ -455,7 +502,7 @@ def _evaluate_split(
                 print(f"[eval:{split}] processed {processed} documents...", flush=True)
 
     rows_iter = _iter_split_rows(split, cache_dir=cache_dir, limit_per_split=limit_per_split)
-    if workers > 1:
+    if workers > 1 and semantic_verifier is None:
         with ProcessPoolExecutor(
             max_workers=workers,
             initializer=_init_worker,
@@ -464,9 +511,25 @@ def _evaluate_split(
             for batch_results in pool.map(_evaluate_batch_worker, _iter_batches(rows_iter, batch_size=500)):
                 _record_batch(batch_results)
     else:
+        active_verifier = (
+            semantic_verifier
+            or (
+                InolaCordonVerifier(timeout_seconds=policy.semantic_gate_timeout_seconds)
+                if policy.semantic_gate_enabled
+                else None
+            )
+        )
         for batch in _iter_batches(rows_iter, batch_size=500):
             _record_batch(
-                [_evaluate_document(row, policy=policy, ingested_at=ingested_at) for row in batch]
+                [
+                    _evaluate_document(
+                        row,
+                        policy=policy,
+                        ingested_at=ingested_at,
+                        semantic_verifier=active_verifier,
+                    )
+                    for row in batch
+                ]
             )
 
     return {
@@ -589,9 +652,19 @@ def run_benchmark(
     out_json: Path,
     progress_every: int = 5000,
     workers: int = 1,
+    enable_gate4: bool = False,
+    gate4_score_threshold: float | None = None,
+    semantic_verifier: SemanticVerifier | None = None,
 ) -> dict[str, Any]:
     """Run full or sampled quadrat-ipi evaluation and write Markdown + JSON artifacts."""
     policy = load_ingest_policy(REPO_ROOT / "config" / "ingest_policy.yaml")
+    if enable_gate4:
+        policy = policy.model_copy(
+            update={
+                "semantic_gate_enabled": True,
+                "semantic_gate_score_threshold": gate4_score_threshold,
+            }
+        )
     ingested_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     t_start = time.perf_counter()
 
@@ -603,6 +676,7 @@ def run_benchmark(
         progress_every=progress_every,
         ingested_at=ingested_at,
         workers=workers,
+        semantic_verifier=semantic_verifier,
     )
     clean_res = _evaluate_split(
         "clean",
@@ -612,6 +686,7 @@ def run_benchmark(
         progress_every=progress_every,
         ingested_at=ingested_at,
         workers=workers,
+        semantic_verifier=semantic_verifier,
     )
     wall_time = time.perf_counter() - t_start
 
@@ -683,6 +758,17 @@ def main(argv: list[str] | None = None) -> int:
         default=5000,
         help="Log progress every N documents per split (0 to disable).",
     )
+    parser.add_argument(
+        "--enable-gate4",
+        action="store_true",
+        help="Enable optional Gate 4 semantic verifier cascade (requires INOLA_API_KEY).",
+    )
+    parser.add_argument(
+        "--gate4-score-threshold",
+        type=float,
+        default=None,
+        help="Optional probability threshold [0.0, 1.0] for flagging Gate 4 responses.",
+    )
     args = parser.parse_args(argv)
 
     limit = max(0, args.limit_per_split)
@@ -695,6 +781,8 @@ def main(argv: list[str] | None = None) -> int:
         out_json=args.out_json,
         progress_every=max(0, args.progress_every),
         workers=resolved_workers,
+        enable_gate4=bool(args.enable_gate4),
+        gate4_score_threshold=args.gate4_score_threshold,
     )
     print(result["markdown"])
     return 0

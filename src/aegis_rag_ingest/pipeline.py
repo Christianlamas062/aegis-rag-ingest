@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import time
 import uuid
 
@@ -14,6 +15,7 @@ from aegis_rag_ingest.models import (
     IngestResponse,
     QuarantineItem,
     RevocationManifest,
+    TaintScanResult,
     TaintedChunkEnvelope,
 )
 from aegis_rag_ingest.network_guard import (
@@ -29,6 +31,12 @@ from aegis_rag_ingest.revocation import (
     VectorPurgePort,
 )
 from aegis_rag_ingest.sanitizer import sanitize_html
+from aegis_rag_ingest.semantic_gate import (
+    InolaCordonVerifier,
+    SemanticVerdict,
+    SemanticVerifier,
+    apply_semantic_threshold,
+)
 from aegis_rag_ingest.taint_scanner import scan_document_and_chunks, seal_biba_envelope
 from aegis_rag_ingest.vault_notifier import VaultBibaNotifier, VaultTaintNotificationError
 
@@ -48,9 +56,11 @@ class IngestPipeline:
         vault_notifier: VaultBibaNotifier | None = None,
         s2s_signing_secret: str | None = None,
         vault_transport: httpx.BaseTransport | None = None,
+        semantic_verifier: SemanticVerifier | None = None,
     ) -> None:
         self.policy = policy or load_ingest_policy()
         self.store = store or LineageStore()
+        self.semantic_verifier: SemanticVerifier | None = semantic_verifier
         self.vector_purge: VectorPurgePort = vector_purge or InMemoryVectorPurgeAdapter()
         self.network_guard = NetworkGuard(
             self.policy,
@@ -110,6 +120,107 @@ class IngestPipeline:
             )
             if self.policy.fail_closed_on_taint_error:
                 raise
+
+    def _run_semantic_gate(
+        self,
+        *,
+        text: str,
+        already_quarantined: bool,
+        trace_id: str,
+        tenant_id: str,
+    ) -> SemanticVerdict:
+        if already_quarantined:
+            verdict = SemanticVerdict(
+                flagged=False,
+                score=None,
+                provider="gate3_deterministic",
+                status="skipped",
+                reason="already_quarantined",
+            )
+            if self.policy.semantic_gate_enabled:
+                self.store.record_telemetry_event(
+                    trace_id=trace_id,
+                    tenant_id=tenant_id,
+                    component="aegis-rag-ingest",
+                    stage="semantic_gate",
+                    latency_ms=0.0,
+                    tokens_used=0,
+                    tokens_saved=0,
+                    status="SKIPPED",
+                    metadata={"reason": "already_quarantined"},
+                )
+            return verdict
+
+        if not self.policy.semantic_gate_enabled:
+            return SemanticVerdict(
+                flagged=False,
+                score=None,
+                provider="disabled",
+                status="skipped",
+                reason="disabled",
+            )
+
+        t0 = time.perf_counter()
+        verifier = self.semantic_verifier
+        if verifier is None:
+            if not (os.getenv("INOLA_API_KEY") or "").strip():
+                verdict = SemanticVerdict(
+                    flagged=False,
+                    score=None,
+                    provider="inola:cordon-mini",
+                    status="fail_closed",
+                    reason="missing_api_key",
+                    audit_code="GATE4_FAIL_CLOSED_MISSING_API_KEY",
+                )
+            else:
+                verifier = InolaCordonVerifier(
+                    timeout_seconds=self.policy.semantic_gate_timeout_seconds,
+                )
+        if verifier is not None:
+            try:
+                raw_verdict = verifier.verify(
+                    text,
+                    timeout_seconds=self.policy.semantic_gate_timeout_seconds,
+                )
+                verdict = apply_semantic_threshold(
+                    raw_verdict,
+                    self.policy.semantic_gate_score_threshold,
+                )
+            except Exception:
+                verdict = SemanticVerdict(
+                    flagged=False,
+                    score=None,
+                    provider=getattr(verifier, "provider_name", "custom"),
+                    status="fail_closed",
+                    reason="verifier_exception",
+                    audit_code="GATE4_FAIL_CLOSED_ERROR",
+                )
+
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        tel_status = (
+            "QUARANTINED"
+            if verdict.flagged
+            else "PASS"
+            if verdict.status == "clean"
+            else (verdict.audit_code or "GATE4_FAIL_CLOSED_ERROR")
+        )
+        self.store.record_telemetry_event(
+            trace_id=trace_id,
+            tenant_id=tenant_id,
+            component="aegis-rag-ingest",
+            stage="semantic_gate",
+            latency_ms=latency_ms,
+            tokens_used=0,
+            tokens_saved=0,
+            status=tel_status,
+            metadata={
+                "provider": verdict.provider,
+                "gate_status": verdict.status,
+                "score": verdict.score,
+                "reason": verdict.reason,
+            },
+        )
+        return verdict
 
     def ingest_url(
         self,
@@ -266,6 +377,24 @@ class IngestPipeline:
             },
         )
 
+        semantic_verdict = self._run_semantic_gate(
+            text=report.sanitized_markdown,
+            already_quarantined=scan.quarantined,
+            trace_id=resolved_trace,
+            tenant_id=tenant_id,
+        )
+        if semantic_verdict.flagged and not scan.quarantined:
+            rule_tag = f"GATE4_SEMANTIC_FLAGGED:{semantic_verdict.provider}"
+            updated_rules = list(scan.matched_rules)
+            if rule_tag not in updated_rules:
+                updated_rules.append(rule_tag)
+            scan = TaintScanResult(
+                risk_score=max(scan.risk_score, self.policy.quarantine_risk_threshold),
+                matched_rules=updated_rules,
+                quarantined=True,
+                excerpt=scan.excerpt or report.sanitized_markdown[:280],
+            )
+
         ingested_at = utc_now_iso()
         total_ms = (time.perf_counter() - overall_start) * 1000.0
 
@@ -286,7 +415,16 @@ class IngestPipeline:
             self._notify_vault_taint(
                 trace_id=resolved_trace,
                 tenant_id=tenant_id,
-                reason="rag_quarantined_prompt_injection",
+                reason=(
+                    "rag_semantic_quarantined_injection"
+                    if semantic_verdict.flagged
+                    else "rag_quarantined_prompt_injection"
+                ),
+            )
+            gate4_provider = (
+                None
+                if semantic_verdict.status == "skipped" and semantic_verdict.reason == "disabled"
+                else semantic_verdict.provider
             )
             return IngestResponse(
                 ok=False,
@@ -296,6 +434,14 @@ class IngestPipeline:
                 canonical_url=fetched.canonical_url,
                 status="QUARANTINED",
                 deduplicated=False,
+                trust_classification="UNTRUSTED_QUARANTINED",
+                biba_integrity="LOW",
+                can_authorize_mutation=False,
+                semantic_verified_clean=False,
+                semantic_gate_status=semantic_verdict.status,
+                semantic_gate_provider=gate4_provider,
+                semantic_gate_score=semantic_verdict.score,
+                semantic_gate_reason=semantic_verdict.reason,
                 document_hash=doc_hash,
                 risk_score=scan.risk_score,
                 matched_rules=scan.matched_rules,
@@ -319,6 +465,7 @@ class IngestPipeline:
                 canonical_url=fetched.canonical_url,
                 ingested_at=ingested_at,
                 risk_score=chunk_scores.get(ch.chunk_id, scan.risk_score),
+                semantic_verdict=semantic_verdict,
             )
             for ch in chunks
         ]
@@ -347,6 +494,8 @@ class IngestPipeline:
         if callable(upsert_hook):
             upsert_hook(tenant_id, envelopes)
 
+        verified_clean = bool(semantic_verdict.status == "clean" and not semantic_verdict.flagged)
+        gate4_provider = None if semantic_verdict.status == "skipped" else semantic_verdict.provider
         return IngestResponse(
             ok=True,
             trace_id=resolved_trace,
@@ -355,6 +504,14 @@ class IngestPipeline:
             canonical_url=fetched.canonical_url,
             status="ACTIVE",
             deduplicated=False,
+            trust_classification="EXTERNAL_VERIFIED_CLEAN" if verified_clean else "UNTRUSTED_WEB",
+            biba_integrity="LOW",
+            can_authorize_mutation=False,
+            semantic_verified_clean=verified_clean,
+            semantic_gate_status=semantic_verdict.status,
+            semantic_gate_provider=gate4_provider,
+            semantic_gate_score=semantic_verdict.score,
+            semantic_gate_reason=semantic_verdict.reason,
             document_hash=doc_hash,
             risk_score=scan.risk_score,
             matched_rules=scan.matched_rules,
