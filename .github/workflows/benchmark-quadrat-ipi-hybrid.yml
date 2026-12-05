@@ -1,0 +1,51 @@
+name: Benchmark Quadrat-IPI Hybrid (Manual)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark-hybrid:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install package and pyarrow
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . pyarrow
+
+      - name: Run full 79,800-doc hybrid Quadrat-IPI + Inola Cordon benchmark
+        env:
+          INOLA_API_KEY: ${{ secrets.INOLA_API_KEY }}
+        run: python -u benchmarks/eval_quadrat_ipi_hybrid.py --poll-interval 15
+
+      - name: Upload hybrid summary artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: quadrat-ipi-hybrid-results
+          path: |
+            benchmarks/QUADRAT_IPI_HYBRID_RESULTS.md
+            benchmarks/results/quadrat_ipi_hybrid_summary.json
+          if-no-files-found: error
+
+      - name: Upload reproducible Gate-4 verdict cache
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quadrat-ipi-hybrid-verdicts
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            benchmarks/data/hybrid_cache/batch_state.json
+            benchmarks/data/hybrid_cache/doc_verdicts.jsonl
+            benchmarks/data/hybrid_cache/live_calibration_200.json
