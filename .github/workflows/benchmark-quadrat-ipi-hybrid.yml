@@ -2,6 +2,12 @@ name: Benchmark Quadrat-IPI Hybrid (Manual)
 
 on:
   workflow_dispatch:
+    inputs:
+      batch_ids:
+        description: "Optional comma-separated existing Inola batch IDs to resume without re-uploading"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -27,6 +33,7 @@ jobs:
       - name: Run full 79,800-doc hybrid Quadrat-IPI + Inola Cordon benchmark
         env:
           INOLA_API_KEY: ${{ secrets.INOLA_API_KEY }}
+          RESUME_BATCH_IDS: ${{ inputs.batch_ids }}
         run: python -u benchmarks/eval_quadrat_ipi_hybrid.py --poll-interval 15
 
       - name: Upload hybrid summary artifacts

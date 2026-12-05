@@ -326,6 +326,7 @@ def _run_or_resume_batches(
     shard_paths: list[Path],
     api_key: str,
     poll_interval_sec: float = 15.0,
+    resume_batch_ids: list[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Submit shards sequentially/safely to Inola Batch API, poll until completion, and parse verdicts."""
     state_path = cache_root / "batch_state.json"
@@ -340,51 +341,65 @@ def _run_or_resume_batches(
     def _save_state() -> None:
         state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
+    active_keys: list[str]
     with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-        for shard_path in shard_paths:
-            key = shard_path.name
-            entry = state.setdefault(key, {})
+        if resume_batch_ids:
+            active_keys = []
+            for idx, bid in enumerate(resume_batch_ids, start=1):
+                key = f"resume_{idx:02d}"
+                active_keys.append(key)
+                entry = state.setdefault(key, {})
+                entry["batch_id"] = bid
+                entry.setdefault("input_file_id", "preexisting")
+            _save_state()
+            print(f"[batch] Resuming {len(active_keys)} existing Inola batch IDs (skipping upload/create).", flush=True)
+        else:
+            active_keys = [p.name for p in shard_paths]
+            for shard_path in shard_paths:
+                key = shard_path.name
+                entry = state.setdefault(key, {})
 
-            if not entry.get("input_file_id"):
-                print(f"[batch] Uploading {key} ({shard_path.stat().st_size / (1024 * 1024):.2f} MiB)...", flush=True)
-                with shard_path.open("rb") as fobj:
-                    up_resp = _http_with_retry(
+                if not entry.get("input_file_id"):
+                    print(f"[batch] Uploading {key} ({shard_path.stat().st_size / (1024 * 1024):.2f} MiB)...", flush=True)
+                    with shard_path.open("rb") as fobj:
+                        up_resp = _http_with_retry(
+                            client,
+                            "POST",
+                            f"{INOLA_BASE_URL}/v1/files",
+                            headers,
+                            data={"purpose": "batch"},
+                            files={"file": (key, fobj, "application/jsonl")},
+                        )
+                    if up_resp.status_code >= 400:
+                        raise RuntimeError(f"File upload failed ({up_resp.status_code}): {up_resp.text[:500]}")
+                    up_data = up_resp.json()
+                    entry["input_file_id"] = up_data["id"]
+                    _save_state()
+                    print(f"[batch] Uploaded {key} -> {entry['input_file_id']}", flush=True)
+
+                if not entry.get("batch_id"):
+                    cr_resp = _http_with_retry(
                         client,
                         "POST",
-                        f"{INOLA_BASE_URL}/v1/files",
-                        headers,
-                        data={"purpose": "batch"},
-                        files={"file": (key, fobj, "application/jsonl")},
+                        f"{INOLA_BASE_URL}/v1/batches",
+                        {**headers, "Content-Type": "application/json"},
+                        json={"input_file_id": entry["input_file_id"], "completion_window": "24h"},
                     )
-                if up_resp.status_code >= 400:
-                    raise RuntimeError(f"File upload failed ({up_resp.status_code}): {up_resp.text[:500]}")
-                up_data = up_resp.json()
-                entry["input_file_id"] = up_data["id"]
-                _save_state()
-                print(f"[batch] Uploaded {key} -> {entry['input_file_id']}", flush=True)
+                    if cr_resp.status_code >= 400:
+                        raise RuntimeError(f"Batch creation failed ({cr_resp.status_code}): {cr_resp.text[:500]}")
+                    cr_data = cr_resp.json()
+                    entry["batch_id"] = cr_data["id"]
+                    entry["status"] = cr_data.get("status", "validating")
+                    _save_state()
+                    print(f"[batch] Created batch for {key} -> {entry['batch_id']} (status={entry['status']})", flush=True)
 
-            if not entry.get("batch_id"):
-                cr_resp = _http_with_retry(
-                    client,
-                    "POST",
-                    f"{INOLA_BASE_URL}/v1/batches",
-                    {**headers, "Content-Type": "application/json"},
-                    json={"input_file_id": entry["input_file_id"], "completion_window": "24h"},
-                )
-                if cr_resp.status_code >= 400:
-                    raise RuntimeError(f"Batch creation failed ({cr_resp.status_code}): {cr_resp.text[:500]}")
-                cr_data = cr_resp.json()
-                entry["batch_id"] = cr_data["id"]
-                entry["status"] = cr_data.get("status", "validating")
-                _save_state()
-                print(f"[batch] Created batch for {key} -> {entry['batch_id']} (status={entry['status']})", flush=True)
-
+        active_key_set = set(active_keys)
         # Poll all active batches until terminal state
         final_statuses = {"completed", "failed", "cancelled"}
         while True:
             pending = [
                 (k, v) for k, v in state.items()
-                if k in {p.name for p in shard_paths} and v.get("status") not in final_statuses
+                if k in active_key_set and v.get("status") not in final_statuses
             ]
             if not pending:
                 break
@@ -411,14 +426,13 @@ def _run_or_resume_batches(
                 )
             still_pending = [
                 v for k, v in state.items()
-                if k in {p.name for p in shard_paths} and v.get("status") not in final_statuses
+                if k in active_key_set and v.get("status") not in final_statuses
             ]
             if still_pending:
                 time.sleep(poll_interval_sec)
 
         # Validate & download output/error files
-        for idx, shard_path in enumerate(shard_paths, start=1):
-            key = shard_path.name
+        for idx, key in enumerate(active_keys, start=1):
             entry = state[key]
             if entry.get("status") != "completed":
                 raise RuntimeError(f"Batch {entry['batch_id']} for {key} ended with status={entry.get('status')}")
@@ -453,7 +467,7 @@ def _run_or_resume_batches(
 
     # Parse all outputs into doc_verdicts.jsonl
     verdicts: dict[str, dict[str, Any]] = {}
-    for idx in range(1, len(shard_paths) + 1):
+    for idx in range(1, len(active_keys) + 1):
         out_local = cache_root / f"batch_output_{idx:02d}.jsonl"
         if out_local.is_file():
             with out_local.open("r", encoding="utf-8") as handle:
@@ -978,11 +992,25 @@ def _render_markdown(summary: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _parse_batch_ids(raw: str) -> list[str]:
+    ids = [part.strip() for part in (raw or "").split(",") if part.strip()]
+    for bid in ids:
+        if not re.fullmatch(r"batch_[A-Za-z0-9_-]+", bid):
+            raise ValueError(f"Invalid Inola batch ID format: {bid!r}")
+    return ids
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Hybrid Quadrat-IPI benchmark (Stage 1 local + Inola Cordon mini).")
     parser.add_argument("--force-stage1", action="store_true", help="Recompute Stage-1 local pass even if cached.")
     parser.add_argument("--poll-interval", type=float, default=15.0, help="Batch polling interval in seconds.")
+    parser.add_argument(
+        "--batch-ids",
+        default=os.getenv("RESUME_BATCH_IDS", ""),
+        help="Optional comma-separated existing Inola batch IDs to fetch/resume without re-uploading.",
+    )
     args = parser.parse_args()
+    resume_batch_ids = _parse_batch_ids(args.batch_ids)
 
     api_key = _get_api_key()
     policy = load_ingest_policy()
@@ -1002,6 +1030,7 @@ def main() -> int:
         shard_paths=shard_paths,
         api_key=api_key,
         poll_interval_sec=args.poll_interval,
+        resume_batch_ids=resume_batch_ids or None,
     )
     live_cal = _run_live_calibration(
         cache_root=cache_root,
